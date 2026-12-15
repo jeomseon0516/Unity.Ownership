@@ -15,14 +15,30 @@ namespace Jeomseon.Unity.Ownership.CodeGen
     [Generator]
     public sealed class ManagedResourceGenerator : ISourceGenerator
     {
+        private static readonly DiagnosticDescriptor AutoLoadRule = new DiagnosticDescriptor(
+            "JMO1015", "Managed asset AutoLoad is unavailable",
+            "Cannot enable AutoLoad for field '{0}': {1}", "Ownership", DiagnosticSeverity.Error, true);
+
         public void Initialize(GeneratorInitializationContext context) => context.RegisterForSyntaxNotifications(() => new Receiver());
 
         public void Execute(GeneratorExecutionContext context)
         {
             if (!(context.SyntaxReceiver is Receiver receiver)) return;
             var fields = receiver.Fields.Select(field => context.Compilation.GetSemanticModel(field.SyntaxTree).GetDeclaredSymbol(field))
-                .OfType<IFieldSymbol>().Select(FieldInfo.Create).Where(info => info.Kind != ManagedKind.None);
-            foreach (var group in fields.GroupBy(info => info.Field.ContainingType))
+                .OfType<IFieldSymbol>().ToArray();
+            foreach (var owner in fields.Where(OwnershipSymbols.IsAddressablesAutoLoad).GroupBy(field => field.ContainingType))
+            {
+                var opted = owner.ToArray();
+                foreach (var field in opted)
+                {
+                    var reason = TryGenerateAutoLoad(context, field, opted.Length);
+                    if (reason != null) context.ReportDiagnostic(Diagnostic.Create(AutoLoadRule,
+                        field.Locations.FirstOrDefault(), field.Name, reason));
+                }
+            }
+            var manual = fields.Where(field => !OwnershipSymbols.IsAddressablesAutoLoad(field))
+                .Select(FieldInfo.Create).Where(info => info.Kind != ManagedKind.None);
+            foreach (var group in manual.GroupBy(info => info.Field.ContainingType))
             {
                 var type = group.Key;
                 if (!OwnershipSymbols.IsSupportedOwner(type) || !OwnershipSymbols.IsPartial(type)) continue;
@@ -31,6 +47,81 @@ namespace Jeomseon.Unity.Ownership.CodeGen
                 validFields = validFields.Where(info => !OwnershipSymbols.TryGetGeneratedMemberCollision(context.Compilation, info.Field, validSymbols, out _)).ToArray();
                 if (validFields.Length > 0) context.AddSource(GetHintName(type), Generate(type, validFields));
             }
+        }
+
+        private static string TryGenerateAutoLoad(GeneratorExecutionContext context, IFieldSymbol field, int count)
+        {
+            const string adapter = "Jeomseon.Unity.Addressables.Ownership.";
+            var type = field.ContainingType;
+            var host = context.Compilation.GetTypeByMetadataName(adapter + "ManagedAssetAutoLoadHost");
+            var contract = context.Compilation.GetTypeByMetadataName(adapter + "IManagedAssetAutoLoadOwner");
+            var slot = context.Compilation.GetTypeByMetadataName(adapter + "ManagedAssetAutoLoadSlot`1");
+            var adapterAssembly = field.GetAttributes().First(attribute =>
+                attribute.AttributeClass?.ToDisplayString() == adapter + "ManagedAssetAttribute").AttributeClass.ContainingAssembly;
+            if (host == null || contract == null || slot == null ||
+                new[] { host, contract, slot }.Any(symbol =>
+                    !SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, adapterAssembly)))
+                return "the required host and typed slot contract are unavailable";
+
+            if (field.IsStatic || field.IsReadOnly || !field.GetAttributes().Any(attribute =>
+                    attribute.AttributeClass?.ToDisplayString() == "UnityEngine.SerializeField"))
+                return "use a mutable, instance [SerializeField]";
+            ITypeSymbol result = null;
+            var referenceType = context.Compilation.GetTypeByMetadataName("UnityEngine.AddressableAssets.AssetReferenceT`1");
+            for (var current = field.Type as INamedTypeSymbol; current != null; current = current.BaseType)
+                if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, referenceType))
+                {
+                    result = current.TypeArguments[0];
+                    break;
+                }
+            if (result == null || !OwnershipSymbols.DerivesFrom(result, "UnityEngine.Object"))
+                return "use a typed AssetReferenceT<T> where T derives from UnityEngine.Object";
+            if (count != 1 || type.ContainingType != null || type.IsGenericType || type.IsAbstract || !type.IsSealed ||
+                !OwnershipSymbols.IsPartial(type) || !OwnershipSymbols.DerivesFrom(type, "UnityEngine.MonoBehaviour") ||
+                type.GetMembers().OfType<IFieldSymbol>().Any(other =>
+                    !SymbolEqualityComparer.Default.Equals(other, field) && OwnershipSymbols.GetManagedKind(other) != ManagedKind.None))
+                return "staging supports one managed field on a sealed, non-generic top-level partial MonoBehaviour";
+            if (!type.GetAttributes().Any(attribute => attribute.AttributeClass?.ToDisplayString() == "UnityEngine.RequireComponent" &&
+                    attribute.ConstructorArguments.Any(arg => SymbolEqualityComparer.Default.Equals(arg.Value as ISymbol, host))))
+                return "explicitly add [RequireComponent(typeof(ManagedAssetAutoLoadHost))] and wire existing prefabs";
+            if (type.AllInterfaces.Any(inherited => SymbolEqualityComparer.Default.Equals(inherited, contract)))
+                return "the AutoLoad host interface is already implemented";
+
+            var name = OwnershipSymbols.GetPropertyName(field.Name);
+            var state = "__autoLoadState_" + field.Name;
+            var stateProperty = state + "OrCreate";
+            if (new[] { name, "Set" + name, "Clear" + name, "Take" + name, state, stateProperty }
+                .Any(member => !SyntaxFacts.IsValidIdentifier(member) || HasAutoLoadMember(type, member)))
+                return "generated member name collides or is not supported";
+            var builder = new StringBuilder("// <auto-generated />\n#nullable disable\n");
+            var ns = type.ContainingNamespace.IsGlobalNamespace ? null : type.ContainingNamespace.ToDisplayString();
+            if (ns != null) builder.Append("namespace ").Append(ns).Append(" {\n");
+            AppendTypeHeader(builder, type);
+            var resultName = result.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
+            var slotType = "global::" + adapter + "ManagedAssetAutoLoadSlot<" + resultName + ">";
+            var lease = "global::Jeomseon.Unity.Addressables.AddressableAssetLease<" + resultName + ">";
+            var interfaceName = "global::" + adapter + "IManagedAssetAutoLoadOwner";
+            builder.Append(" : ").Append(interfaceName).Append(" {\n")
+                .Append("private ").Append(slotType).Append(" ").Append(state).Append(";\n")
+                .Append("private ").Append(slotType).Append(" ").Append(stateProperty).Append(" => ").Append(state)
+                .Append(" ??= new ").Append(slotType).Append("(destroyCancellationToken);\n")
+                .Append("public ").Append(resultName).Append(" ").Append(name).Append(" => ").Append(state).Append("?.Value;\n")
+                .Append("public void Set").Append(name).Append("(").Append(lease).Append(" value) => ").Append(stateProperty).Append(".Set(value);\n")
+                .Append("public void Clear").Append(name).Append("() => ").Append(stateProperty).Append(".Set(null);\n")
+                .Append("public ").Append(lease).Append(" Take").Append(name).Append("() => ").Append(stateProperty).Append(".Take();\n")
+                .Append("void ").Append(interfaceName).Append(".BeginManagedAssetAutoLoad(global::Jeomseon.Unity.Addressables.IAddressablesService service) => ")
+                .Append(stateProperty).Append(".Begin(@").Append(field.Name).Append(", service, this);\n")
+                .Append("void ").Append(interfaceName).Append(".EndManagedAssetAutoLoad() => ").Append(state).Append("?.Dispose();\n}");
+            if (ns != null) builder.Append("}\n");
+            context.AddSource(GetHintName(type) + ".AutoLoad.g.cs", builder.ToString());
+            return null;
+        }
+
+        private static bool HasAutoLoadMember(INamedTypeSymbol type, string member)
+        {
+            for (var current = type; current != null; current = current.BaseType)
+                if (current.GetMembers(member).Length != 0) return true;
+            return false;
         }
 
         private static string Generate(INamedTypeSymbol type, IReadOnlyList<FieldInfo> fields)
@@ -220,6 +311,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
         private static void AnalyzeField(SymbolAnalysisContext context)
         {
             var field = (IFieldSymbol)context.Symbol;
+            if (OwnershipSymbols.IsAddressablesAutoLoad(field)) return; // Generator owns JMO1015.
             var kind = OwnershipSymbols.GetManagedKind(field);
             if (kind == ManagedKind.None) return;
             var location = field.Locations.FirstOrDefault();
@@ -454,6 +546,24 @@ namespace Jeomseon.Unity.Ownership.CodeGen
         private const string ManagedAssetCollection = "Jeomseon.Unity.Addressables.Ownership.ManagedAssetCollectionAttribute";
         private const string ManagedPooled = "Jeomseon.Unity.GameObjectPooling.Ownership.ManagedPooledObjectAttribute";
         private const string Handle = "Jeomseon.Unity.Ownership.IOwnershipHandle<T>";
+        public static bool IsAddressablesAutoLoad(IFieldSymbol field) => field.GetAttributes().Any(attribute =>
+            attribute.AttributeClass?.ToDisplayString() == "Jeomseon.Unity.Addressables.Ownership.ManagedAssetAttribute" &&
+            attribute.NamedArguments.Any(argument => argument.Key == "AutoLoad" && argument.Value.Value is bool enabled && enabled));
+
+        public static string GetAutoLoadBlockReason(IFieldSymbol field)
+        {
+            if (field.IsStatic || field.IsReadOnly || !field.GetAttributes().Any(attribute =>
+                    attribute.AttributeClass?.ToDisplayString() == "UnityEngine.SerializeField"))
+                return "use a mutable, instance [SerializeField]";
+            for (var type = field.Type as INamedTypeSymbol; type != null; type = type.BaseType)
+            {
+                if (type.OriginalDefinition.ToDisplayString() == "UnityEngine.AddressableAssets.AssetReferenceT<TObject>" &&
+                    DerivesFrom(type.TypeArguments[0], "UnityEngine.Object"))
+                    return "the typed field is recognized, but the generated owner/host and adapter integration is not enabled";
+            }
+            return "use a typed AssetReferenceT<T> where T derives from UnityEngine.Object";
+        }
+
         public static ManagedKind GetManagedKind(IFieldSymbol field)
         {
             foreach (var attribute in field.GetAttributes())
