@@ -28,7 +28,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
                 if (!OwnershipSymbols.IsSupportedOwner(type) || !OwnershipSymbols.IsPartial(type)) continue;
                 var validFields = group.Where(info => info.IsValid).ToArray();
                 var validSymbols = validFields.Select(info => info.Field).ToArray();
-                validFields = validFields.Where(info => !OwnershipSymbols.TryGetGeneratedMemberCollision(info.Field, validSymbols, out _)).ToArray();
+                validFields = validFields.Where(info => !OwnershipSymbols.TryGetGeneratedMemberCollision(context.Compilation, info.Field, validSymbols, out _)).ToArray();
                 if (validFields.Length > 0) context.AddSource(GetHintName(type), Generate(type, validFields));
             }
         }
@@ -104,7 +104,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
                 builder.Append("public global::Jeomseon.Unity.GameObjectPooling.Ownership.PooledInstanceLease<").Append(rawType).Append("> Take").Append(property)
                     .Append("() => __Take").Append(property).Append("<global::Jeomseon.Unity.GameObjectPooling.Ownership.PooledInstanceLease<").Append(rawType).Append(">>();\n");
             }
-            builder.Append("public void Clear").Append(property).Append("() => ").Append(exchange).Append("(null, default, false);\n")
+            builder.Append("public void Clear").Append(property).Append("() => ").Append(exchange).Append("((global::System.IDisposable)null, default(").Append(rawType).Append("), false);\n")
                 .Append("private TOwned __Take").Append(property).Append("<TOwned>() where TOwned : class, global::System.IDisposable\n{\n")
                 .Append("if (").Append(resource).Append(" == null) return null;\n")
                 .Append("var owned = ").Append(resource).Append(" as TOwned;\n")
@@ -122,7 +122,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
 
         private static void GenerateSetter(StringBuilder builder, string property, string resourceType, string member, string exchange) =>
             builder.Append("public void Set").Append(property).Append('(').Append(resourceType).Append(" value) => ").Append(exchange)
-                .Append("(value, value == null ? default : value.").Append(member).Append(", value != null && value.IsValid);\n");
+                .Append("((global::System.IDisposable)value, value == null ? default : value.").Append(member).Append(", value != null && value.IsValid);\n");
 
         private static void GenerateGenericHandle(StringBuilder builder, FieldInfo info)
         {
@@ -140,7 +140,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
                 .Append("var previous = ").Append(field.Name).Append("; var previousRegistration = ").Append(registration).Append(";\n")
                 .Append(field.Name).Append(" = value; ").Append(registration).Append(" = nextRegistration;\n")
                 .Append("previousRegistration?.Dispose(); previous?.Dispose();\n}\n")
-                .Append("public void Clear").Append(property).Append("() => Set").Append(property).Append("(null);\n")
+                .Append("public void Clear").Append(property).Append("() => Set").Append(property).Append("((").Append(handleType).Append(")null);\n")
                 .Append("public ").Append(handleType).Append(" Take").Append(property).Append("()\n{\n")
                 .Append("var owned = ").Append(field.Name).Append("; if (owned == null) return null;\n")
                 .Append(registration).Append("?.Dispose(); ").Append(registration).Append(" = null; ").Append(field.Name).Append(" = null; return owned;\n}\n");
@@ -236,7 +236,7 @@ namespace Jeomseon.Unity.Ownership.CodeGen
             {
                 var managedFields = field.ContainingType.GetMembers().OfType<IFieldSymbol>()
                     .Where(candidate => OwnershipSymbols.GetManagedKind(candidate) != ManagedKind.None).ToArray();
-                if (OwnershipSymbols.TryGetGeneratedMemberCollision(field, managedFields, out var memberName))
+                if (OwnershipSymbols.TryGetGeneratedMemberCollision(context.Compilation, field, managedFields, out var memberName))
                     context.ReportDiagnostic(Diagnostic.Create(GeneratedMemberCollisionRule, location, field.Name, memberName, field.ContainingType.Name));
             }
             if (partial && valid && owner) context.ReportDiagnostic(Diagnostic.Create(BorrowedRule, location, field.Name, OwnershipSymbols.GetPropertyName(field.Name)));
@@ -488,11 +488,12 @@ namespace Jeomseon.Unity.Ownership.CodeGen
             var name = fieldName.TrimStart('_');
             return name.Length == 0 ? "Resource" : char.ToUpperInvariant(name[0]) + name.Substring(1);
         }
-        public static bool TryGetGeneratedMemberCollision(IFieldSymbol field, IReadOnlyList<IFieldSymbol> managedFields, out string memberName)
+        public static bool TryGetGeneratedMemberCollision(Compilation compilation, IFieldSymbol field, IReadOnlyList<IFieldSymbol> managedFields, out string memberName)
         {
             foreach (var name in GetGeneratedMemberNames(field))
             {
-                if (field.ContainingType.GetMembers(name).Any(member => !IsGeneratedOwnershipMember(member)) ||
+                if (field.ContainingType.GetMembers(name).Any(member => !IsGeneratedOwnershipMember(member) &&
+                        ConflictsWithDeclaration(compilation, field, member)) ||
                     managedFields.Any(other => !SymbolEqualityComparer.Default.Equals(other, field) && GetGeneratedMemberNames(other).Contains(name)))
                 {
                     memberName = name;
@@ -502,6 +503,50 @@ namespace Jeomseon.Unity.Ownership.CodeGen
             memberName = null;
             return false;
         }
+        // GetMembers(name) has already matched the name. C# permits method overloads
+        // by generic arity and parameter signature, but not by return type or staticness.
+        private static bool ConflictsWithDeclaration(Compilation compilation, IFieldSymbol field, ISymbol member)
+        {
+            if (!(member is IMethodSymbol method)) return true;
+            var property = GetPropertyName(field.Name);
+            var suffix = field.Name.TrimStart('_');
+            if (member.Name == property || member.Name == "__ownershipResource_" + suffix ||
+                member.Name == "__ownershipRegistration_" + suffix) return true;
+            var parameters = method.Parameters;
+            if (member.Name == "__Take" + property) return method.Arity == 1 && parameters.Length == 0;
+            if (method.Arity != 0 || parameters.Any(p => p.RefKind != RefKind.None)) return false;
+            if (member.Name == "__Exchange" + property)
+                return parameters.Length == 3 && parameters[0].Type.SpecialType == SpecialType.System_IDisposable &&
+                    SymbolEqualityComparer.Default.Equals(parameters[1].Type, field.Type) &&
+                    parameters[2].Type.SpecialType == SpecialType.System_Boolean;
+            if (member.Name != "Set" + property) return parameters.Length == 0;
+            if (parameters.Length != 1) return false;
+
+            var parameter = parameters[0].Type;
+            bool Matches(string metadataName, ITypeSymbol argument = null)
+            {
+                var definition = compilation.GetTypeByMetadataName(metadataName);
+                return definition != null && SymbolEqualityComparer.Default.Equals(parameter,
+                    argument == null ? definition : definition.Construct(argument));
+            }
+            switch (GetManagedKind(field))
+            {
+                case ManagedKind.AddressableAsset:
+                    return Matches("Jeomseon.Unity.Addressables.AddressableAssetLease`1", field.Type) ||
+                        (IsType(field.Type, "UnityEngine.GameObject") &&
+                            Matches("Jeomseon.Unity.Addressables.AddressableInstanceHandle"));
+                case ManagedKind.AddressableCollection:
+                    return Matches("Jeomseon.Unity.Addressables.AddressableAssetCollectionLease`1",
+                        GetReadOnlyListElementType(field.Type));
+                case ManagedKind.PooledObject:
+                    return IsType(field.Type, "UnityEngine.GameObject")
+                        ? Matches("Jeomseon.Unity.GameObjectPooling.Ownership.PooledGameObjectLease")
+                        : Matches("Jeomseon.Unity.GameObjectPooling.Ownership.PooledInstanceLease`1", field.Type);
+                default:
+                    return SymbolEqualityComparer.Default.Equals(parameter, field.Type);
+            }
+        }
+
         private static bool IsGeneratedOwnershipMember(ISymbol member) => member.DeclaringSyntaxReferences.Any(reference =>
             reference.SyntaxTree.FilePath.EndsWith(".Ownership.g.cs", StringComparison.Ordinal));
         private static IEnumerable<string> GetGeneratedMemberNames(IFieldSymbol field)
@@ -511,9 +556,10 @@ namespace Jeomseon.Unity.Ownership.CodeGen
             yield return property;
             yield return "Set" + property;
             yield return "Clear" + property;
-            yield return "Take" + property;
-            yield return "__ownershipRegistration_" + suffix;
             var kind = GetManagedKind(field);
+            if (kind != ManagedKind.AddressableAsset || !IsType(field.Type, "UnityEngine.GameObject"))
+                yield return "Take" + property;
+            yield return "__ownershipRegistration_" + suffix;
             if (kind == ManagedKind.GenericHandle) yield break;
             yield return "__ownershipResource_" + suffix;
             yield return "__Exchange" + property;
